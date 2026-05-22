@@ -13,13 +13,24 @@ import com.ddia.bitcask.interfaces.LogWriter;
 import com.ddia.bitcask.util.BitcaskFileHelpers;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.util.AbstractMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** BitcaskEngine */
 class BitcaskImpl implements Bitcask {
   // 2GB
   private static final long MAX_FILE_SIZE_BYTES = Integer.MAX_VALUE;
+  private static final long COMPACTION_FREQUENCY_IN_SECONDS = TimeUnit.DAYS.toSeconds(1);
   private final Path directory;
   private final SyncConfig syncConfig;
   // the index
@@ -52,11 +63,41 @@ class BitcaskImpl implements Bitcask {
     // fill the keyDir
     fillKeyDirWithHintFiles();
     fillKeyDirWithoutHintFiles();
+    configureCompactionSchedular();
+  }
+
+  private void configureCompactionSchedular() {
+    // we will make it starts at midnight
+    LocalTime targetTime = LocalTime.MIDNIGHT;
+    LocalDateTime now = LocalDateTime.now();
+    LocalDateTime nextRun = now.with(targetTime);
+
+    // If the time has already passed today, schedule it for tomorrow
+    if (now.compareTo(nextRun) > 0) {
+      nextRun = nextRun.plusDays(1);
+    }
+
+    Duration duration = Duration.between(now, nextRun);
+    long delay = duration.getSeconds();
+    ScheduledExecutorService schedular = Executors.newScheduledThreadPool(1);
+    Runnable compactionTask =
+        () -> {
+          try {
+            this.merge();
+          } catch (IOException ex) {
+            System.out.println("Failed in the compaction process");
+          }
+        };
+    schedular.scheduleAtFixedRate(
+        compactionTask, delay, COMPACTION_FREQUENCY_IN_SECONDS, TimeUnit.SECONDS);
   }
 
   @Override
   public String get(String key) throws IOException {
     KeyDirEntry keyDirEntry = keyDir.get(key);
+    if (keyDirEntry == null) {
+      return null;
+    }
     long fileId = keyDirEntry.getFileId();
     LogReader logFile = readableFiles.get(fileId);
     return logFile.readSpecificEntry(keyDirEntry);
@@ -84,6 +125,7 @@ class BitcaskImpl implements Bitcask {
   public void merge() throws IOException {
 
     List<Path> filesToMerge = BitcaskFileHelpers.getReadOnlyFiles(directory);
+    if (filesToMerge.size() == 0) return;
     LogWriter compactedLogWriter = openFreshCompactedFile();
     HintWriter compactedHintWriter = openMatchingHintFile(compactedLogWriter);
 
@@ -118,14 +160,18 @@ class BitcaskImpl implements Bitcask {
     List<Path> hintFiles = BitcaskFileHelpers.getHintFilesChronologically(directory);
     for (Path hintFilepPath : hintFiles) {
       HintReader hintReader = new HintReaderImpl(hintFilepPath);
-      HintFileEntry hintFileEntry = hintReader.readNextHintEntry();
-      KeyDirEntry newKeyDirEntry =
-          new KeyDirEntry(
-              BitcaskFileHelpers.getFileId(hintFilepPath),
-              hintFileEntry.getValueSize(),
-              hintFileEntry.getValuePosition(),
-              hintFileEntry.getTimestamp());
-      keyDir.put(hintFileEntry.getKey(), newKeyDirEntry);
+      while (true) {
+
+        HintFileEntry hintFileEntry = hintReader.readNextHintEntry();
+        if (hintFileEntry == null) break;
+        KeyDirEntry newKeyDirEntry =
+            new KeyDirEntry(
+                BitcaskFileHelpers.getFileId(hintFilepPath),
+                hintFileEntry.getValueSize(),
+                hintFileEntry.getValuePosition(),
+                hintFileEntry.getTimestamp());
+        keyDir.put(hintFileEntry.getKey(), newKeyDirEntry);
+      }
     }
   }
 
@@ -134,15 +180,18 @@ class BitcaskImpl implements Bitcask {
     List<Path> logFiles = BitcaskFileHelpers.getFilesNeedingFullParse(directory);
     for (Path logFilepPath : logFiles) {
       LogReader logReader = new LogReaderImpl(logFilepPath);
-      LogFileEntry logFileEntry = logReader.readNextLogEntry();
-      if (logFileEntry == null) break;
-      KeyDirEntry newKeyDirEntry =
-          new KeyDirEntry(
-              BitcaskFileHelpers.getFileId(logFilepPath),
-              logFileEntry.getValueSize(),
-              logFileEntry.getValuePosition(),
-              logFileEntry.getTimestamp());
-      keyDir.put(logFileEntry.getKey(), newKeyDirEntry);
+      while (true) {
+
+        LogFileEntry logFileEntry = logReader.readNextLogEntry();
+        if (logFileEntry == null) break;
+        KeyDirEntry newKeyDirEntry =
+            new KeyDirEntry(
+                BitcaskFileHelpers.getFileId(logFilepPath),
+                logFileEntry.getValueSize(),
+                logFileEntry.getValuePosition(),
+                logFileEntry.getTimestamp());
+        keyDir.put(logFileEntry.getKey(), newKeyDirEntry);
+      }
     }
   }
 
@@ -202,5 +251,37 @@ class BitcaskImpl implements Bitcask {
       if (reader != null) reader.close();
       java.nio.file.Files.deleteIfExists(path);
     }
+  }
+
+  public BlockingQueue<Map.Entry<String, String>> getAll() {
+    // limit the queue to 1,000 items. BackPressure
+    BlockingQueue<Map.Entry<String, String>> queue = new LinkedBlockingQueue<>(1000);
+
+    new Thread(
+            () -> {
+              try {
+                for (Map.Entry<String, KeyDirEntry> entry : keyDir.entrySet()) {
+                  String key = entry.getKey();
+                  KeyDirEntry keyDirEntry = entry.getValue();
+                  LogReader logFile = readableFiles.get(keyDirEntry.getFileId());
+                  String value = logFile.readSpecificEntry(keyDirEntry);
+
+                  // .put() will block if the queue hits 1,000 items
+                  queue.put(new AbstractMap.SimpleEntry<>(key, value));
+                }
+              } catch (Exception e) {
+                System.err.println("Error reading disk during getAll: " + e.getMessage());
+              } finally {
+                try {
+                  queue.put(Bitcask.END);
+                } catch (InterruptedException ie) {
+                  Thread.currentThread().interrupt();
+                }
+              }
+            },
+            "Bitcask-Disk-Reader")
+        .start();
+
+    return queue;
   }
 }

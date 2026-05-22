@@ -111,6 +111,8 @@ public class BitcaskFileHelpers {
   }
 
   public static Path createMatchingHintFilePath(Path directory) {
-    return directory.resolve(getFileId(directory) + HINT_EXT);
+    Path parentDirectory = directory.getParent();
+
+    return parentDirectory.resolve(getFileId(directory) + HINT_EXT);
   }
 }

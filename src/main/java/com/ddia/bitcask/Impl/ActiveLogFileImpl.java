@@ -47,8 +47,8 @@ public class ActiveLogFileImpl implements ActiveLogFile {
 
   @Override
   public void close() throws IOException {
-    // TODO Auto-generated method stub
-    throw new UnsupportedOperationException("Unimplemented method 'close'");
+    logReaderImpl.close();
+    logWriterImpl.close();
   }
 
   @Override

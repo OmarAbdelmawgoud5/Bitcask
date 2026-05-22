@@ -10,18 +10,24 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /** LogWriterImpl */
 public class LogWriterImpl implements LogWriter {
   private final FileChannel channel;
   private final Path path;
+  private ScheduledExecutorService scheduler;
+  private final SyncConfig syncConfig;
 
   public LogWriterImpl(Path path, SyncConfig syncConfig) throws IOException {
     this.path = path;
     this.channel =
         FileChannel.open(
             path, StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE);
-    configureSync(syncConfig);
+    this.syncConfig = syncConfig;
+    configureSchedular();
   }
 
   @Override
@@ -42,20 +48,32 @@ public class LogWriterImpl implements LogWriter {
     while (byteBuffer.hasRemaining()) {
       channel.write(byteBuffer);
     }
+    sync();
     long fileId = BitcaskFileHelpers.getFileId(path);
     return new KeyDirEntry(
         fileId, logFileEntry.getValueSize(), valuePosition, logFileEntry.getTimestamp());
   }
 
-  private void configureSync(SyncConfig syncConfig) throws IOException {
-    switch (syncConfig) {
-      case SYNC_ON_EVERY_WRITE:
-        channel.force(true);
-        break;
-      case SYNC_EVERY_SEC:
-        break;
-      case NONE:
-        channel.force(false);
+  private void sync() throws IOException {
+    if (syncConfig == SyncConfig.SYNC_ON_EVERY_WRITE) channel.force(true);
+  }
+
+  private void configureSchedular() throws IOException {
+
+    if (syncConfig == SyncConfig.SYNC_EVERY_SEC) {
+      scheduler = Executors.newScheduledThreadPool(1);
+
+      Runnable syncTask =
+          () -> {
+            try {
+              channel.force(true);
+              System.out.println("Forced Write at: " + System.currentTimeMillis());
+
+            } catch (IOException ex) {
+              System.out.println("couldn't open " + path.toUri());
+            }
+          };
+      scheduler.scheduleAtFixedRate(syncTask, 1, 1, TimeUnit.SECONDS);
     }
   }
 
@@ -71,7 +89,14 @@ public class LogWriterImpl implements LogWriter {
 
   @Override
   public void close() throws IOException {
-    // TODO Auto-generated method stub
-    throw new UnsupportedOperationException("Unimplemented method 'close'");
+    if (scheduler != null) {
+      scheduler.shutdown();
+      try {
+        scheduler.awaitTermination(2, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }
+    channel.close();
   }
 }

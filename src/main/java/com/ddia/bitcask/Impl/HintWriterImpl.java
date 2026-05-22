@@ -39,7 +39,6 @@ public class HintWriterImpl implements HintWriter {
 
   @Override
   public void close() throws IOException {
-	// TODO Auto-generated method stub
-	throw new UnsupportedOperationException("Unimplemented method 'close'");
+    channel.close();
   }
 }

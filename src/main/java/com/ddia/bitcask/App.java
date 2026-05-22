@@ -1,6 +1,7 @@
 package com.ddia.bitcask;
 
 import com.ddia.bitcask.Impl.BitcaskFactory;
+import com.ddia.bitcask.enums.SyncConfig;
 import com.ddia.bitcask.interfaces.Bitcask;
 import java.util.Scanner;
 
@@ -8,9 +9,10 @@ public class App {
   public static void main(String[] args) {
     try {
       // Initialize your actual database engine
-      Bitcask bitcask = BitcaskFactory.getInstance("/home/omar/Documents/bitcaskDB/");
+      Bitcask bitcask =
+          BitcaskFactory.getInstance(
+              "/home/omar/Documents/bitcaskDB/", SyncConfig.SYNC_ON_EVERY_WRITE);
       Scanner scanner = new Scanner(System.in);
-
       System.out.println("\n=== Bitcask Interactive CLI ===");
 
       while (true) {
